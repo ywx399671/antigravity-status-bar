@@ -26,8 +26,9 @@
 
     const portProtocols = new Map();
     const sessionCache = new Map();
+    const errorBackoffCache = new Map();
     const inflightRequests = new Map();
-    let summariesCache = { endpointKey: '', pending: null };
+    let summariesCache = { endpointKey: '', data: null, fetchedAt: 0, pending: null };
     let modelCatalogCache = { endpointKey: '', map: new Map(), labels: [], quotaEntries: [], fetchedAt: 0, pending: null };
     let quotaSummaryCache = { endpointKey: '', groups: [], fetchedAt: 0, pending: null };
 
@@ -143,17 +144,25 @@
     const STREAM_MAX_DEPTH = 64;
     const JSON_ESCAPE_CHARS = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
     const JSON_NUMBER_RE = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/;
+    const STR_SCAN_RE = /["\\\x00-\x1f]/g;
+    const SKIP_STR_SCAN_RE = /["\\]/g;
+    const SKIP_STRUCT_SCAN_RE = /["{}\[\]]/g;
 
-    /** 创建按白名单裁剪字段的流式 JSON 解析器，防止长对话 RPC 响应占满内存 */
-    function createRpcJsonFilter(rootSchema = RPC_PROJECTION_SCHEMA, maxBytes = STREAM_MAX_BYTES) {
+    /** 创建按白名单裁剪字段的流式 JSON 解析器，支持元素级流式消费与非白名单子树快速跳过，防止长对话 RPC 响应占满内存 */
+    function createRpcJsonFilter(rootSchema = RPC_PROJECTION_SCHEMA, maxBytes = STREAM_MAX_BYTES, streamConsumers = null) {
         const frames = [];
         let activeToken = null;
         let rootValue;
         let completed = false;
         let retainedBytes = 0;
+        let skipDepth = 0;
+        let skipInString = false;
+        let skipEscape = false;
 
         const raise = (msg) => {
-            throw new Error(msg || 'Language server 返回了无效 JSON');
+            const err = new Error(msg || 'Language server 返回了无效 JSON');
+            err.noProtocolRetry = true;
+            throw err;
         };
 
         const addCost = (bytes) => {
@@ -175,6 +184,21 @@
                 : undefined;
         };
 
+        const resolveConsumer = (schema, parentFrame) => {
+            if (!streamConsumers) return null;
+            if (streamConsumers instanceof Map) {
+                const fn = streamConsumers.get(schema);
+                return typeof fn === 'function' ? fn : null;
+            }
+            if (typeof streamConsumers === 'object' && parentFrame && !parentFrame.isArray && parentFrame.field) {
+                const fn = Object.prototype.hasOwnProperty.call(streamConsumers, parentFrame.field)
+                    ? streamConsumers[parentFrame.field]
+                    : null;
+                return typeof fn === 'function' ? fn : null;
+            }
+            return null;
+        };
+
         const canReadValue = () => {
             const top = topFrame();
             return top ? (top.stage === 'value' || top.stage === 'valueOrEnd') : !completed;
@@ -189,7 +213,10 @@
                 return;
             }
             if (top.stage !== 'value' && top.stage !== 'valueOrEnd') raise();
-            if (val !== DROP && top.target) {
+            if (top.isArray && top.consumer) {
+                top.consumer(val === DROP ? null : val);
+                retainedBytes = top.baseBytes;
+            } else if (val !== DROP && top.target) {
                 addCost(32 + (top.schema === SUMMARIES_MAP_SCHEMA ? top.field.length * 2 : 0));
                 if (top.isArray) {
                     top.target.push(val);
@@ -241,26 +268,34 @@
             const tk = activeToken;
             activeToken = null;
             if (!JSON_NUMBER_RE.test(tk.buf)) raise();
-            const parsed = JSON.parse(tk.buf);
-            commitValue(tk.schema === SCALAR || tk.schema === DURATION ? parsed : DROP);
+            const keep = tk.schema === SCALAR || tk.schema === DURATION;
+            commitValue(keep ? JSON.parse(tk.buf) : DROP);
         };
 
         const onDelimiter = (ch) => {
             const top = topFrame();
             if (ch === '{' || ch === '[') {
-                if (!canReadValue() || frames.length >= STREAM_MAX_DEPTH) raise();
+                if (!canReadValue()) raise();
                 const isArray = ch === '[';
                 const raw = resolveSlotSchema();
                 const schema = !isArray && raw === DURATION ? DURATION_OBJECT_SCHEMA : raw;
                 const keep = typeof schema === 'object' && schema !== null && (!isArray || schema !== SUMMARIES_MAP_SCHEMA);
-                const target = keep ? (isArray ? [] : {}) : null;
-                if (target) addCost(64);
+                if (!keep) {
+                    skipDepth = 1;
+                    return;
+                }
+                if (frames.length >= STREAM_MAX_DEPTH) raise();
+                const consumer = isArray ? resolveConsumer(schema, top) : null;
+                const target = isArray ? [] : {};
+                addCost(64);
                 frames.push({
                     schema,
                     isArray,
                     target,
                     field: null,
                     stage: isArray ? 'valueOrEnd' : 'keyOrEnd',
+                    consumer,
+                    baseBytes: retainedBytes,
                 });
                 return;
             }
@@ -290,6 +325,42 @@
             write(chunk) {
                 let pos = 0;
                 while (pos < chunk.length) {
+                    if (skipDepth > 0) {
+                        if (skipInString) {
+                            if (skipEscape) {
+                                skipEscape = false;
+                                pos++;
+                                continue;
+                            }
+                            SKIP_STR_SCAN_RE.lastIndex = pos;
+                            const hit = SKIP_STR_SCAN_RE.exec(chunk);
+                            if (!hit) {
+                                pos = chunk.length;
+                                break;
+                            }
+                            pos = hit.index + 1;
+                            if (hit[0] === '\\') skipEscape = true;
+                            else skipInString = false;
+                            continue;
+                        }
+                        SKIP_STRUCT_SCAN_RE.lastIndex = pos;
+                        const hit = SKIP_STRUCT_SCAN_RE.exec(chunk);
+                        if (!hit) {
+                            pos = chunk.length;
+                            break;
+                        }
+                        pos = hit.index + 1;
+                        const sym = hit[0];
+                        if (sym === '"') {
+                            skipInString = true;
+                        } else if (sym === '{' || sym === '[') {
+                            skipDepth++;
+                        } else {
+                            skipDepth--;
+                            if (skipDepth === 0) commitValue(DROP);
+                        }
+                        continue;
+                    }
                     const tk = activeToken;
                     if (tk && tk.kind === 'str') {
                         if (tk.esc === 1) {
@@ -311,9 +382,8 @@
                             }
                             continue;
                         }
-                        const scan = /["\\\x00-\x1f]/g;
-                        scan.lastIndex = pos;
-                        const hit = scan.exec(chunk);
+                        STR_SCAN_RE.lastIndex = pos;
+                        const hit = STR_SCAN_RE.exec(chunk);
                         const segEnd = hit ? hit.index : chunk.length;
                         appendStringChunk(chunk.slice(pos, segEnd));
                         pos = segEnd;
@@ -359,7 +429,7 @@
             },
             finish() {
                 if (activeToken && activeToken.kind === 'prim') closePrimitive();
-                if (activeToken || frames.length || !completed || !rootValue || typeof rootValue !== 'object') {
+                if (skipDepth > 0 || skipInString || activeToken || frames.length || !completed || !rootValue || typeof rootValue !== 'object') {
                     raise();
                 }
                 return rootValue;
@@ -406,16 +476,56 @@
         return { port, csrf, protocol, key: `${port}:${csrf}` };
     }
 
-    function sendRpcOnce(protocol, port, csrf, method, payloadText) {
+    const rpcHttpAgent = new http.Agent({
+        keepAlive: true,
+        keepAliveMsecs: 10000,
+        maxSockets: 8,
+        maxFreeSockets: 4,
+        timeout: 30000,
+    });
+    const rpcHttpsAgent = new https.Agent({
+        keepAlive: true,
+        keepAliveMsecs: 10000,
+        maxSockets: 8,
+        maxFreeSockets: 4,
+        timeout: 30000,
+        rejectUnauthorized: false,
+    });
+    if (app && typeof app.on === 'function') {
+        app.on('before-quit', () => {
+            try { rpcHttpAgent.destroy(); } catch {}
+            try { rpcHttpsAgent.destroy(); } catch {}
+        });
+    }
+
+    function isStaleKeepAliveError(err) {
+        if (!err) return false;
+        const code = err.code;
+        if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ECONNABORTED' || code === 'ERR_SOCKET_CLOSED') {
+            return true;
+        }
+        return /socket hang up/i.test(String(err.message || ''));
+    }
+
+    function sendRpcOnce(protocol, port, csrf, method, payloadText, options = null) {
+        const streamConsumers = options && options.streamConsumers ? options.streamConsumers : null;
         return new Promise((resolve, reject) => {
             const mod = protocol === 'https' ? https : http;
+            const agent = protocol === 'https' ? rpcHttpsAgent : rpcHttpAgent;
+            let settled = false;
+            let responseReceived = false;
+            const settleReject = (err) => {
+                if (settled) return;
+                settled = true;
+                reject(err);
+            };
             const req = mod.request(
                 {
                     hostname: '127.0.0.1',
                     port,
                     path: RPC_SERVICE + method,
                     method: 'POST',
-                    agent: false,
+                    agent,
                     ...(protocol === 'https' ? { rejectUnauthorized: false } : {}),
                     headers: {
                         'Content-Type': 'application/json',
@@ -425,10 +535,11 @@
                     },
                 },
                 (res) => {
-                    const streamFilter = createRpcJsonFilter();
-                    let settled = false;
+                    responseReceived = true;
+                    const streamFilter = createRpcJsonFilter(RPC_PROJECTION_SCHEMA, STREAM_MAX_BYTES, streamConsumers);
                     const fail = (err) => {
                         if (settled) return;
+                        if (err && typeof err === 'object') err.noProtocolRetry = true;
                         settled = true;
                         reject(err);
                         res.destroy();
@@ -449,38 +560,51 @@
                         if (settled) return;
                         settled = true;
                         if (res.statusCode !== 200) {
-                            reject(Object.assign(new Error(`RPC ${method} HTTP ${res.statusCode}`), { status: res.statusCode }));
+                            reject(Object.assign(new Error(`RPC ${method} HTTP ${res.statusCode}`), { status: res.statusCode, noProtocolRetry: true }));
                             return;
                         }
                         try {
                             resolve(streamFilter.finish());
                         } catch (err) {
+                            if (err && typeof err === 'object') err.noProtocolRetry = true;
                             reject(err);
                         }
                     });
                 }
             );
-            req.on('error', reject);
+            req.on('error', (err) => {
+                if (req.reusedSocket && !responseReceived && isStaleKeepAliveError(err)) {
+                    err.isStaleKeepAlive = true;
+                }
+                settleReject(err);
+            });
             req.setTimeout(10000, () => req.destroy(new Error(`RPC ${method} timeout`)));
             req.end(payloadText);
         });
     }
 
-    async function callLsRpc(endpoint, method, body) {
+    async function callLsRpc(endpoint, method, body, options = null) {
         const payloadText = JSON.stringify(body || {});
         const preferred = portProtocols.get(endpoint.port) || endpoint.protocol || 'https';
         const order = preferred === 'https' ? ['https', 'http'] : ['http', 'https'];
         let lastErr = null;
         for (const protocol of order) {
-            try {
-                const result = await sendRpcOnce(protocol, endpoint.port, endpoint.csrf, method, payloadText);
-                portProtocols.set(endpoint.port, protocol);
-                if (portProtocols.size > 16) portProtocols.delete(portProtocols.keys().next().value);
-                return result;
-            } catch (err) {
-                lastErr = err;
-                // HTTP 4xx/5xx 说明协议层已通，无需再换协议重试
-                if (err && typeof err.status === 'number') throw err;
+            for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                    const result = await sendRpcOnce(protocol, endpoint.port, endpoint.csrf, method, payloadText, options);
+                    portProtocols.set(endpoint.port, protocol);
+                    if (portProtocols.size > 16) portProtocols.delete(portProtocols.keys().next().value);
+                    return result;
+                } catch (err) {
+                    lastErr = err;
+                    // 复用的 Keep-Alive 连接若在发送前被对端关闭，在同一协议上重建连接重试一次
+                    if (attempt === 0 && err && err.isStaleKeepAlive) {
+                        continue;
+                    }
+                    // HTTP 4xx/5xx 或已收到响应后的解析/超限错误说明协议层已通，无需再换协议重试
+                    if (err && (typeof err.status === 'number' || err.noProtocolRetry)) throw err;
+                    break;
+                }
             }
         }
         throw lastErr || new Error('Language server RPC failed');
@@ -1030,16 +1154,48 @@
         };
     }
 
-    async function getSummaries(endpoint) {
-        if (summariesCache.endpointKey !== endpoint.key) {
-            summariesCache = { endpointKey: endpoint.key, pending: null };
+    const SUMMARIES_TTL_MS = 1000;
+    const ERROR_BACKOFF_BASE_MS = 5000;
+    const ERROR_BACKOFF_MAX_MS = 60000;
+
+    function resetEndpointCachesIfChanged(endpointKey) {
+        if (summariesCache.endpointKey !== endpointKey) {
+            summariesCache = { endpointKey, data: null, fetchedAt: 0, pending: null };
             sessionCache.clear();
+            errorBackoffCache.clear();
+        }
+    }
+
+    function recordErrorBackoff(endpointKey, id) {
+        const prev = errorBackoffCache.get(id);
+        const failures = prev && prev.endpointKey === endpointKey ? prev.failures + 1 : 1;
+        const delay = Math.min(ERROR_BACKOFF_MAX_MS, ERROR_BACKOFF_BASE_MS * Math.pow(2, failures - 1));
+        errorBackoffCache.delete(id);
+        errorBackoffCache.set(id, {
+            endpointKey,
+            failures,
+            retryAfter: Date.now() + delay,
+        });
+        while (errorBackoffCache.size > 64) {
+            errorBackoffCache.delete(errorBackoffCache.keys().next().value);
+        }
+    }
+
+    async function getSummaries(endpoint, force = false) {
+        resetEndpointCachesIfChanged(endpoint.key);
+        if (!force && summariesCache.data && (Date.now() - summariesCache.fetchedAt) < SUMMARIES_TTL_MS) {
+            return summariesCache.data;
         }
         if (summariesCache.pending) return summariesCache.pending;
         summariesCache.pending = callLsRpc(endpoint, 'GetAllCascadeTrajectories', { excludeSubtrajectories: false })
-            .then((res) => (res && res.trajectorySummaries && typeof res.trajectorySummaries === 'object')
-                ? res.trajectorySummaries
-                : {})
+            .then((res) => {
+                const data = (res && res.trajectorySummaries && typeof res.trajectorySummaries === 'object')
+                    ? res.trajectorySummaries
+                    : {};
+                summariesCache.data = data;
+                summariesCache.fetchedAt = Date.now();
+                return data;
+            })
             .finally(() => {
                 summariesCache.pending = null;
             });
@@ -1055,29 +1211,38 @@
         for (let pageIdx = 0; pageIdx < 1024; pageIdx++) {
             if (visitedOffsets.has(offset)) break;
             visitedOffsets.add(offset);
-            const page = await callLsRpc(endpoint, 'GetCascadeTrajectoryGeneratorMetadata', {
-                cascadeId,
-                generatorMetadataOffset: offset,
-                includeMessages: false,
-            });
-            const items = (page && (page.generatorMetadata || page.generatorMetadatas)) || [];
-            if (!Array.isArray(items) || items.length === 0) {
-                return { offset, latestChat, cacheSlots, speedSlots, emptyAtStart: pageIdx === 0 && startOffset > 0 };
-            }
-            for (let i = 0; i < items.length; i++) {
-                const chat = items[i] && items[i].chatModel;
+            let pageItemCount = 0;
+            const consumeGeneratorItem = (item) => {
+                const idx = offset + pageItemCount;
+                pageItemCount++;
+                const chat = item && item.chatModel;
                 if (chat) {
                     if (buildContextMetrics(chat, modelCatalog) || !latestChat) {
                         latestChat = chat;
                     }
-                    cacheSlots[offset + i] = readCacheSlot(chat.usage);
-                    speedSlots[offset + i] = readSpeedSlot(chat);
+                    cacheSlots[idx] = readCacheSlot(chat.usage);
+                    speedSlots[idx] = readSpeedSlot(chat);
                 } else {
-                    cacheSlots[offset + i] = null;
-                    speedSlots[offset + i] = null;
+                    cacheSlots[idx] = null;
+                    speedSlots[idx] = null;
                 }
+            };
+            await callLsRpc(
+                endpoint,
+                'GetCascadeTrajectoryGeneratorMetadata',
+                {
+                    cascadeId,
+                    generatorMetadataOffset: offset,
+                    includeMessages: false,
+                },
+                {
+                    streamConsumers: new Map([[GENERATORS_ARRAY_SCHEMA, consumeGeneratorItem]]),
+                }
+            );
+            if (pageItemCount === 0) {
+                return { offset, latestChat, cacheSlots, speedSlots, emptyAtStart: pageIdx === 0 && startOffset > 0 };
             }
-            offset += items.length;
+            offset += pageItemCount;
         }
         cacheSlots.length = offset;
         speedSlots.length = offset;
@@ -1185,29 +1350,7 @@
         };
     }
 
-    async function queryConversationContext(rawId, force) {
-        const endpoint = getLsEndpoint();
-        if (!endpoint) return { status: 'offline', running: false, conversationId: null, context: null, cache: null, speed: null, breakdown: null, quota: null };
-        if (typeof rawId !== 'string' || !UUID_RE.test(rawId)) {
-            const [catalogState, quotaGroups] = await Promise.all([
-                getModelCatalog(endpoint, Boolean(force)),
-                getQuotaSummary(endpoint, Boolean(force)),
-            ]);
-            const quota = buildQuotaPayload(catalogState.quotaEntries, quotaGroups, null, null, catalogState.labels);
-            return { status: 'new', running: false, conversationId: null, context: null, cache: null, speed: null, breakdown: null, quota };
-        }
-        const id = rawId.toLowerCase();
-        const summaries = await getSummaries(endpoint);
-        const summary = summaries[id];
-        if (!summary) {
-            const [catalogState, quotaGroups] = await Promise.all([
-                getModelCatalog(endpoint, Boolean(force)),
-                getQuotaSummary(endpoint, Boolean(force)),
-            ]);
-            const quota = buildQuotaPayload(catalogState.quotaEntries, quotaGroups, null, null, catalogState.labels);
-            return { status: 'new', running: false, conversationId: id, context: null, cache: null, speed: null, breakdown: null, quota };
-        }
-
+    function buildAndStoreSessionPayload(endpointKey, id, summary, scan, catalogState, quotaGroups) {
         const stepCount = parseNonNegInt(summary.stepCount);
         const lastInputIdx = parseNonNegInt(summary.lastUserInputStepIndex);
         const statusStr = String(summary.status || '');
@@ -1215,61 +1358,7 @@
         const mark = JSON.stringify([stepCount, summary.lastModifiedTime || null, statusStr || null, lastInputIdx]);
         const settled = SETTLED_STATUS_RE.test(statusStr);
 
-        const cached = sessionCache.get(id);
-        const now = Date.now();
-        if (cached && cached.endpointKey === endpoint.key && !force && cached.mark === mark) {
-            const ttl = settled ? 10000 : 1200;
-            if (now - cached.verifiedAt < ttl) {
-                const quotaAge = now - quotaSummaryCache.fetchedAt;
-                if (quotaAge < QUOTA_SUMMARY_TTL_MS && cached.payload && cached.payload.quota) {
-                    return cached.payload;
-                }
-                const [catalogState, quotaGroups] = await Promise.all([
-                    getModelCatalog(endpoint, false),
-                    getQuotaSummary(endpoint, false),
-                ]);
-                const freshQuota = buildQuotaPayload(catalogState.quotaEntries, quotaGroups, cached.lastChat, cached.payload && cached.payload.context && cached.payload.context.model, catalogState.labels);
-                cached.payload = { ...cached.payload, quota: freshQuota };
-                return cached.payload;
-            }
-        }
-
-        const justSettled = Boolean(cached && !cached.settled && settled);
-        const shouldForceQuota = Boolean(force || justSettled);
-
-        const canIncremental = Boolean(
-            cached &&
-            cached.endpointKey === endpoint.key &&
-            !force &&
-            cached.offset > 0 &&
-            (
-                (stepCount !== null && cached.stepCount !== null && stepCount > cached.stepCount) ||
-                !cached.settled ||
-                cached.mark === mark
-            ) &&
-            (stepCount === null || cached.stepCount === null || stepCount >= cached.stepCount) &&
-            (lastInputIdx === null || cached.lastInputIdx === null || lastInputIdx >= cached.lastInputIdx)
-        );
-
-        const [catalogState, quotaGroups, initialScan] = await Promise.all([
-            getModelCatalog(endpoint, Boolean(force)),
-            getQuotaSummary(endpoint, shouldForceQuota),
-            fetchLatestChatModel(
-                endpoint,
-                id,
-                canIncremental ? Math.max(0, cached.offset - 1) : 0,
-                canIncremental ? cached.lastChat : null,
-                canIncremental ? cached.cacheSlots : null,
-                canIncremental ? cached.speedSlots : null,
-                modelCatalogCache.endpointKey === endpoint.key ? modelCatalogCache.map : null
-            ),
-        ]);
         const modelCatalog = catalogState.map;
-        let scan = initialScan;
-        if (scan.emptyAtStart) {
-            scan = await fetchLatestChatModel(endpoint, id, 0, null, null, null, modelCatalog);
-        }
-
         const context = buildContextMetrics(scan.latestChat, modelCatalog);
         const cache = aggregateCacheSlots(scan.cacheSlots);
         const speed = aggregateSpeedSlots(scan.speedSlots);
@@ -1286,9 +1375,10 @@
             quota,
         };
 
+        errorBackoffCache.delete(id);
         sessionCache.delete(id);
         sessionCache.set(id, {
-            endpointKey: endpoint.key,
+            endpointKey,
             mark,
             settled,
             stepCount,
@@ -1304,6 +1394,168 @@
             sessionCache.delete(sessionCache.keys().next().value);
         }
         return payload;
+    }
+
+    async function queryConversationContext(rawId, force) {
+        const endpoint = getLsEndpoint();
+        if (!endpoint) return { status: 'offline', running: false, conversationId: null, context: null, cache: null, speed: null, breakdown: null, quota: null };
+        resetEndpointCachesIfChanged(endpoint.key);
+
+        if (typeof rawId !== 'string' || !UUID_RE.test(rawId)) {
+            const [catalogState, quotaGroups] = await Promise.all([
+                getModelCatalog(endpoint, Boolean(force)),
+                getQuotaSummary(endpoint, Boolean(force)),
+            ]);
+            const quota = buildQuotaPayload(catalogState.quotaEntries, quotaGroups, null, null, catalogState.labels);
+            return { status: 'new', running: false, conversationId: null, context: null, cache: null, speed: null, breakdown: null, quota };
+        }
+
+        const id = rawId.toLowerCase();
+        const cached = sessionCache.get(id);
+        const hasValidCache = Boolean(cached && cached.endpointKey === endpoint.key);
+        const now = Date.now();
+
+        // 错误退避：非强制刷新且处于退避窗口内时直接返回，避免持续冲击异常会话
+        const backoff = errorBackoffCache.get(id);
+        if (!force && backoff && backoff.endpointKey === endpoint.key && now < backoff.retryAfter) {
+            if (hasValidCache && cached.payload) return cached.payload;
+            return { status: 'error', running: false, conversationId: id, context: null, cache: null, speed: null, breakdown: null, quota: null };
+        }
+
+        try {
+            // 首次切页（无本地缓存）：并行拉取 summaries、模型目录、额度与历史元数据，节省一次串行 RTT
+            if (!hasValidCache) {
+                const scanPromise = fetchLatestChatModel(
+                    endpoint,
+                    id,
+                    0,
+                    null,
+                    null,
+                    null,
+                    modelCatalogCache.endpointKey === endpoint.key ? modelCatalogCache.map : null
+                ).then(
+                    (value) => ({ ok: true, value }),
+                    (error) => ({ ok: false, error })
+                );
+                const [summaries, catalogState, quotaGroups, scanResult] = await Promise.all([
+                    getSummaries(endpoint, Boolean(force)),
+                    getModelCatalog(endpoint, Boolean(force)),
+                    getQuotaSummary(endpoint, Boolean(force)),
+                    scanPromise,
+                ]);
+                const summary = summaries[id];
+                if (!summary) {
+                    errorBackoffCache.delete(id);
+                    const quota = buildQuotaPayload(catalogState.quotaEntries, quotaGroups, null, null, catalogState.labels);
+                    return { status: 'new', running: false, conversationId: id, context: null, cache: null, speed: null, breakdown: null, quota };
+                }
+                if (!scanResult.ok) throw scanResult.error;
+                return buildAndStoreSessionPayload(endpoint.key, id, summary, scanResult.value, catalogState, quotaGroups);
+            }
+
+            const summaries = await getSummaries(endpoint, Boolean(force));
+            const summary = summaries[id];
+            if (!summary) {
+                errorBackoffCache.delete(id);
+                const [catalogState, quotaGroups] = await Promise.all([
+                    getModelCatalog(endpoint, Boolean(force)),
+                    getQuotaSummary(endpoint, Boolean(force)),
+                ]);
+                const quota = buildQuotaPayload(catalogState.quotaEntries, quotaGroups, null, null, catalogState.labels);
+                return { status: 'new', running: false, conversationId: id, context: null, cache: null, speed: null, breakdown: null, quota };
+            }
+
+            const stepCount = parseNonNegInt(summary.stepCount);
+            const lastInputIdx = parseNonNegInt(summary.lastUserInputStepIndex);
+            const statusStr = String(summary.status || '');
+            const mark = JSON.stringify([stepCount, summary.lastModifiedTime || null, statusStr || null, lastInputIdx]);
+            const settled = SETTLED_STATUS_RE.test(statusStr);
+
+            // 已 settled 且 summary mark 未变：直接命中缓存；force=true 仅刷额度不重扫历史
+            if (cached.settled && settled && cached.mark === mark) {
+                errorBackoffCache.delete(id);
+                const checkNow = Date.now();
+                cached.verifiedAt = checkNow;
+                if (!force) {
+                    const quotaAge = checkNow - quotaSummaryCache.fetchedAt;
+                    if (quotaAge < QUOTA_SUMMARY_TTL_MS && cached.payload && cached.payload.quota) {
+                        return cached.payload;
+                    }
+                }
+                const [catalogState, quotaGroups] = await Promise.all([
+                    getModelCatalog(endpoint, Boolean(force)),
+                    getQuotaSummary(endpoint, Boolean(force)),
+                ]);
+                const freshQuota = buildQuotaPayload(
+                    catalogState.quotaEntries,
+                    quotaGroups,
+                    cached.lastChat,
+                    cached.payload && cached.payload.context && cached.payload.context.model,
+                    catalogState.labels
+                );
+                cached.payload = { ...cached.payload, quota: freshQuota };
+                return cached.payload;
+            }
+
+            // 未 settled 但 mark 未变且在短 TTL 内，命中缓存
+            if (!force && cached.mark === mark && (Date.now() - cached.verifiedAt) < 1200) {
+                errorBackoffCache.delete(id);
+                const quotaAge = Date.now() - quotaSummaryCache.fetchedAt;
+                if (quotaAge < QUOTA_SUMMARY_TTL_MS && cached.payload && cached.payload.quota) {
+                    return cached.payload;
+                }
+                const [catalogState, quotaGroups] = await Promise.all([
+                    getModelCatalog(endpoint, false),
+                    getQuotaSummary(endpoint, false),
+                ]);
+                const freshQuota = buildQuotaPayload(
+                    catalogState.quotaEntries,
+                    quotaGroups,
+                    cached.lastChat,
+                    cached.payload && cached.payload.context && cached.payload.context.model,
+                    catalogState.labels
+                );
+                cached.payload = { ...cached.payload, quota: freshQuota };
+                return cached.payload;
+            }
+
+            const justSettled = Boolean(!cached.settled && settled);
+            const shouldForceQuota = Boolean(force || justSettled);
+
+            const canIncremental = Boolean(
+                cached.offset > 0 &&
+                (
+                    (stepCount !== null && cached.stepCount !== null && stepCount > cached.stepCount) ||
+                    !cached.settled ||
+                    cached.mark === mark
+                ) &&
+                (stepCount === null || cached.stepCount === null || stepCount >= cached.stepCount) &&
+                (lastInputIdx === null || cached.lastInputIdx === null || lastInputIdx >= cached.lastInputIdx)
+            );
+
+            const [catalogState, quotaGroups, initialScan] = await Promise.all([
+                getModelCatalog(endpoint, Boolean(force)),
+                getQuotaSummary(endpoint, shouldForceQuota),
+                fetchLatestChatModel(
+                    endpoint,
+                    id,
+                    canIncremental ? Math.max(0, cached.offset - 1) : 0,
+                    canIncremental ? cached.lastChat : null,
+                    canIncremental ? cached.cacheSlots : null,
+                    canIncremental ? cached.speedSlots : null,
+                    modelCatalogCache.endpointKey === endpoint.key ? modelCatalogCache.map : null
+                ),
+            ]);
+            const modelCatalog = catalogState.map;
+            let scan = initialScan;
+            if (scan.emptyAtStart) {
+                scan = await fetchLatestChatModel(endpoint, id, 0, null, null, null, modelCatalog);
+            }
+            return buildAndStoreSessionPayload(endpoint.key, id, summary, scan, catalogState, quotaGroups);
+        } catch (err) {
+            recordErrorBackoff(endpoint.key, id);
+            throw err;
+        }
     }
 
     function isAuthorizedMetricsSender(event) {
@@ -1348,27 +1600,26 @@
         window.__agCtxMonitorInstalled = true;
 
         const RING_HOST_CLASS = 'ag-ctx-monitor-host';
-        const SPEED_HOST_CLASS = 'ag-ctx-speed-host';
         const CARD_PORTAL_ID = 'ag-ctx-card-portal';
         const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-        const RING_R = 6;
-        const RING_C = 2 * Math.PI * RING_R;
-        const RING_ARC = RING_C * 0.75;
         const BIG_R = 25;
         const BIG_C = 2 * Math.PI * BIG_R;
         const BIG_ARC = BIG_C * 0.75;
+        const SYNC_THROTTLE_MS = 180;
+        const COMPACT_LEVELS = ['', 'narrow', 'minimal', 'tiny', 'hidden'];
 
         const instances = new Map();
         let cardPortal = null;
         let cardRoot = null;
         let activeInst = null;
-        let activeAnchor = 'ring';
         let pinnedOpen = false;
         let hoverOpen = false;
         let breakdownOpen = false;
         let hoverTimer = null;
         let closeTimer = null;
-        let layoutScheduled = false;
+        let lastSyncAt = 0;
+        let syncTimer = null;
+        let syncRafId = 0;
 
         function isVisible(el) {
             return Boolean(el && el.isConnected && !el.closest('[hidden],[inert]') && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden');
@@ -1503,9 +1754,6 @@
                             beforeNode: rightGroup,
                             afterNode: null,
                             leftGroup,
-                            modelBtn: null,
-                            speedParent: null,
-                            speedAfter: null,
                         });
                         continue;
                     }
@@ -1518,9 +1766,6 @@
                     beforeNode: null,
                     afterNode: surface && surface.parentElement === box ? surface : null,
                     leftGroup: null,
-                    modelBtn: null,
-                    speedParent: null,
-                    speedAfter: null,
                 });
             }
             return candidates;
@@ -2367,19 +2612,19 @@
                 host,
                 root,
                 barRingC: BAR_RING_C,
-                speedHost: null,
-                speedRoot: null,
                 conversationId: null,
                 latestPayload: null,
                 lastFetchAt: 0,
                 lastToolbarWidth: -1,
+                overflowCompactWidth: 0,
                 isFetching: false,
                 fetchEpoch: 0,
+                layoutRaf: 0,
                 resizeObserver: null,
                 modelObserver: null,
             };
 
-            bindCardTrigger(inst, trigger, 'ring');
+            bindCardTrigger(inst, trigger);
             root.addEventListener('pointerdown', (e) => e.stopPropagation());
             root.addEventListener('click', (e) => e.stopPropagation());
 
@@ -2414,13 +2659,12 @@
             return Boolean(ringMoved);
         }
 
-        function bindCardTrigger(inst, btn, anchorName) {
+        function bindCardTrigger(inst, btn) {
             btn.addEventListener('pointerenter', () => {
                 clearTimeout(closeTimer);
                 if (pinnedOpen) return;
                 hoverTimer = setTimeout(() => {
                     activeInst = inst;
-                    activeAnchor = anchorName;
                     hoverOpen = true;
                     renderPortalCard(inst);
                     updateCardVisibility();
@@ -2437,12 +2681,11 @@
                 e.stopPropagation();
                 clearTimeout(hoverTimer);
                 clearTimeout(closeTimer);
-                if (pinnedOpen && activeInst === inst && activeAnchor === anchorName) {
+                if (pinnedOpen && activeInst === inst) {
                     pinnedOpen = false;
                     hoverOpen = false;
                 } else {
                     activeInst = inst;
-                    activeAnchor = anchorName;
                     pinnedOpen = true;
                     renderPortalCard(inst);
                     if (Date.now() - inst.lastFetchAt >= 5000) {
@@ -2468,22 +2711,19 @@
         }
 
         function getActiveAnchorTrigger() {
-            if (!activeInst) return { mode: 'ring', el: null };
-            return {
-                mode: 'ring',
-                el: activeInst.root.getElementById('ctx-trigger'),
-            };
+            if (!activeInst) return null;
+            return activeInst.root.getElementById('ctx-trigger');
         }
 
-        function updateCardVisibility(skipFetch = false) {
+        function updateCardVisibility() {
             ensureCardPortal();
             const card = cardRoot ? cardRoot.getElementById('ctx-card') : null;
             if (!card) return;
-            const anchor = getActiveAnchorTrigger();
+            const anchorEl = getActiveAnchorTrigger();
             const canShow = Boolean(
                 activeInst &&
                 activeInst.host.isConnected &&
-                anchor.el &&
+                anchorEl &&
                 activeInst.host.getAttribute('data-compact') !== 'hidden'
             );
             const open = Boolean((pinnedOpen || hoverOpen) && canShow);
@@ -2504,12 +2744,12 @@
             if (!cardRoot) return;
             const card = cardRoot.getElementById('ctx-card');
             if (!card || card.hidden) return;
-            const anchor = getActiveAnchorTrigger();
-            if (!anchor.el || !anchor.el.isConnected) {
+            const anchorEl = getActiveAnchorTrigger();
+            if (!anchorEl || !anchorEl.isConnected) {
                 card.hidden = true;
                 return;
             }
-            const tr = anchor.el.getBoundingClientRect();
+            const tr = anchorEl.getBoundingClientRect();
             const cw = card.offsetWidth || 318;
             const ch = card.offsetHeight || 205;
             const anchorW = Math.min(cw, 318);
@@ -2524,6 +2764,10 @@
         }
 
         function observeToolbar(inst, comp) {
+            if (inst.layoutRaf) {
+                cancelAnimationFrame(inst.layoutRaf);
+                inst.layoutRaf = 0;
+            }
             if (inst.resizeObserver) inst.resizeObserver.disconnect();
             if (inst.modelObserver) inst.modelObserver.disconnect();
             const modelScope = (comp.box && comp.box.isConnected)
@@ -2535,6 +2779,8 @@
                     const nextDomModel = readDomSelectedModelText(inst);
                     if (nextDomModel !== inst.lastDomModel) {
                         inst.lastDomModel = nextDomModel;
+                        inst.lastToolbarWidth = -1;
+                        inst.overflowCompactWidth = 0;
                         renderInstance(inst);
                         void refreshInstance(inst, false);
                     }
@@ -2549,8 +2795,12 @@
             }
             if (typeof ResizeObserver !== 'function') return;
             inst.resizeObserver = new ResizeObserver(() => {
-                fitInstanceLayout(inst);
-                if (inst === activeInst) positionCard();
+                if (inst.layoutRaf) return;
+                inst.layoutRaf = requestAnimationFrame(() => {
+                    inst.layoutRaf = 0;
+                    fitInstanceLayout(inst);
+                    if (inst === activeInst) positionCard();
+                });
             });
             if (comp.toolbar) inst.resizeObserver.observe(comp.toolbar);
             if (comp.mountParent && comp.mountParent !== comp.toolbar) {
@@ -2558,39 +2808,71 @@
             }
         }
 
+        function setHostCompact(host, level) {
+            const cur = host.getAttribute('data-compact') || '';
+            if (cur === level) return;
+            if (level) host.setAttribute('data-compact', level);
+            else host.removeAttribute('data-compact');
+        }
+
         function fitInstanceLayout(inst) {
             const { host, comp } = inst;
             if (!host || !comp || !comp.toolbar || !comp.toolbar.isConnected) return;
-            const dark = detectDarkTheme(comp.box);
-            const prevHostCompact = host.getAttribute('data-compact') || '';
-            host.setAttribute('data-theme', dark ? 'dark' : 'light');
-            host.removeAttribute('data-compact');
-
-            const tbWidth = comp.toolbar.clientWidth || 0;
-            inst.lastToolbarWidth = tbWidth;
-            const leftOverflow = () => Boolean(comp.leftGroup && comp.leftGroup.isConnected && comp.leftGroup.scrollWidth > comp.leftGroup.clientWidth + 2);
-
-            let nextHostCompact = '';
-            if ((tbWidth > 0 && tbWidth < 590) || leftOverflow()) {
-                nextHostCompact = 'narrow';
-                host.setAttribute('data-compact', 'narrow');
-                if ((tbWidth > 0 && tbWidth < 460) || leftOverflow()) {
-                    nextHostCompact = 'minimal';
-                    host.setAttribute('data-compact', 'minimal');
-                    if ((tbWidth > 0 && tbWidth < 350) || leftOverflow()) {
-                        nextHostCompact = 'tiny';
-                        host.setAttribute('data-compact', 'tiny');
-                        if ((tbWidth > 0 && tbWidth < 250) || leftOverflow()) {
-                            nextHostCompact = 'hidden';
-                            host.setAttribute('data-compact', 'hidden');
-                        }
-                    }
-                }
+            const nextTheme = detectDarkTheme(comp.box) ? 'dark' : 'light';
+            if (host.getAttribute('data-theme') !== nextTheme) {
+                host.setAttribute('data-theme', nextTheme);
             }
 
+            const prevHostCompact = host.getAttribute('data-compact') || '';
+            const tbWidth = comp.toolbar.clientWidth || 0;
+            const leftOverflow = () => Boolean(comp.leftGroup && comp.leftGroup.isConnected && comp.leftGroup.scrollWidth > comp.leftGroup.clientWidth + 2);
+
+            let widthLevelIdx = 0;
+            if (tbWidth > 0) {
+                if (tbWidth < 250) widthLevelIdx = 4;
+                else if (tbWidth < 350) widthLevelIdx = 3;
+                else if (tbWidth < 460) widthLevelIdx = 2;
+                else if (tbWidth < 590) widthLevelIdx = 1;
+            }
+
+            const prevIdx = Math.max(0, COMPACT_LEVELS.indexOf(prevHostCompact));
+            const widthChanged = tbWidth !== inst.lastToolbarWidth;
+            inst.lastToolbarWidth = tbWidth;
+
+            let targetIdx;
+            if (!widthChanged && prevIdx >= widthLevelIdx) {
+                if (!leftOverflow()) {
+                    return;
+                }
+                targetIdx = Math.min(COMPACT_LEVELS.length - 1, prevIdx + 1);
+            } else if (
+                prevIdx > widthLevelIdx &&
+                inst.overflowCompactWidth > 0 &&
+                tbWidth > 0 &&
+                tbWidth < inst.overflowCompactWidth + 12
+            ) {
+                targetIdx = prevIdx;
+            } else {
+                targetIdx = widthLevelIdx;
+            }
+
+            setHostCompact(host, COMPACT_LEVELS[targetIdx]);
+            let overflowTriggered = false;
+            while (targetIdx < COMPACT_LEVELS.length - 1 && leftOverflow()) {
+                overflowTriggered = true;
+                targetIdx++;
+                setHostCompact(host, COMPACT_LEVELS[targetIdx]);
+            }
+            if (overflowTriggered) {
+                inst.overflowCompactWidth = tbWidth;
+            } else if (targetIdx <= widthLevelIdx) {
+                inst.overflowCompactWidth = 0;
+            }
+
+            const nextHostCompact = COMPACT_LEVELS[targetIdx];
             if (inst === activeInst && (pinnedOpen || hoverOpen)) {
                 if (prevHostCompact !== nextHostCompact) {
-                    updateCardVisibility(true);
+                    updateCardVisibility();
                 } else {
                     positionCard();
                 }
@@ -2813,7 +3095,6 @@
             const isOwnOrEditor = (el) => {
                 if (!el) return true;
                 if (inst.host && (el === inst.host || inst.host.contains(el))) return true;
-                if (inst.speedHost && (el === inst.speedHost || inst.speedHost.contains(el))) return true;
                 if (typeof el.closest === 'function' && el.closest('[contenteditable="true"],[role="textbox"],textarea,input')) return true;
                 return false;
             };
@@ -3193,15 +3474,19 @@
         }
 
         function sync() {
+            lastSyncAt = Date.now();
             const comps = findAllComposers();
             const seen = new Set(comps.map((c) => c.box));
 
             for (const [box, inst] of instances.entries()) {
                 if (seen.has(box)) continue;
+                if (inst.layoutRaf) {
+                    cancelAnimationFrame(inst.layoutRaf);
+                    inst.layoutRaf = 0;
+                }
                 if (inst.resizeObserver) inst.resizeObserver.disconnect();
                 if (inst.modelObserver) inst.modelObserver.disconnect();
                 if (inst.host.isConnected) inst.host.remove();
-                if (inst.speedHost && inst.speedHost.isConnected) inst.speedHost.remove();
                 instances.delete(box);
                 if (activeInst === inst) {
                     activeInst = null;
@@ -3229,11 +3514,14 @@
                     inst.latestPayload = null;
                     inst.lastFetchAt = 0;
                     inst.lastToolbarWidth = -1;
+                    inst.overflowCompactWidth = 0;
                     inst.isFetching = false;
                     renderInstance(inst);
                     void refreshInstance(inst, true);
                 } else if (nextDomModel !== inst.lastDomModel) {
                     inst.lastDomModel = nextDomModel;
+                    inst.lastToolbarWidth = -1;
+                    inst.overflowCompactWidth = 0;
                     renderInstance(inst);
                     void refreshInstance(inst, false);
                 } else if (moved || (comp.toolbar && comp.toolbar.clientWidth !== inst.lastToolbarWidth)) {
@@ -3242,27 +3530,59 @@
             }
         }
 
-        function scheduleSync() {
-            if (layoutScheduled) return;
-            layoutScheduled = true;
-            requestAnimationFrame(() => {
-                layoutScheduled = false;
+        function scheduleSync(immediate = false) {
+            const run = () => {
+                syncRafId = 0;
                 sync();
-            });
+            };
+            if (immediate) {
+                if (syncTimer) {
+                    clearTimeout(syncTimer);
+                    syncTimer = null;
+                }
+                if (!syncRafId) {
+                    syncRafId = requestAnimationFrame(run);
+                }
+                return;
+            }
+            if (syncRafId || syncTimer) return;
+            const elapsed = Date.now() - lastSyncAt;
+            if (elapsed >= SYNC_THROTTLE_MS) {
+                syncRafId = requestAnimationFrame(run);
+            } else {
+                syncTimer = setTimeout(() => {
+                    syncTimer = null;
+                    if (!syncRafId) {
+                        syncRafId = requestAnimationFrame(run);
+                    }
+                }, SYNC_THROTTLE_MS - elapsed);
+            }
         }
 
         function isOwnUiTarget(target) {
             if (cardPortal && (target === cardPortal || cardPortal.contains(target))) return true;
             for (const inst of instances.values()) {
                 if (target === inst.host || inst.host.contains(target)) return true;
-                if (inst.speedHost && (target === inst.speedHost || inst.speedHost.contains(target))) return true;
             }
             return false;
         }
 
         const domObserver = new MutationObserver((records) => {
-            if (records.some((r) => !isOwnUiTarget(r.target))) {
-                scheduleSync();
+            let hasExternal = false;
+            let isImmediate = false;
+            for (const r of records) {
+                if (isOwnUiTarget(r.target)) continue;
+                hasExternal = true;
+                if (
+                    r.type === 'attributes' &&
+                    (r.attributeName === 'data-cascade-id' || r.attributeName === 'data-testid' || r.attributeName === 'hidden' || r.attributeName === 'inert')
+                ) {
+                    isImmediate = true;
+                    break;
+                }
+            }
+            if (hasExternal) {
+                scheduleSync(isImmediate);
             }
         });
         domObserver.observe(document.documentElement, {
@@ -3278,7 +3598,7 @@
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape' && (pinnedOpen || hoverOpen)) closeCard();
         });
-        document.addEventListener('focusin', scheduleSync);
+        document.addEventListener('focusin', () => scheduleSync(false));
         window.addEventListener('resize', () => {
             for (const inst of instances.values()) {
                 fitInstanceLayout(inst);
